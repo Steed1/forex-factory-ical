@@ -1,6 +1,7 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.request import urlopen
+import re
+from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 
@@ -12,7 +13,42 @@ SORTIE = DOSSIER / "ff_rouge_paris.ics"
 tz_ff = ZoneInfo("America/New_York")
 tz_paris = ZoneInfo("Europe/Paris")
 
-xml_data = urlopen(XML_URL, timeout=20).read()
+
+def escape_ics_text(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+    )
+
+
+def parse_ff_datetime(date_str: str, time_str: str) -> datetime | None:
+    cleaned_time = re.sub(r"\s+", "", time_str).upper()
+    if not date_str or not cleaned_time:
+        return None
+    if any(token in cleaned_time for token in ("ALLDAY", "TENTATIVE", "TBD")):
+        return None
+
+    for fmt in ("%m-%d-%Y %I:%M%p", "%m-%d-%Y %H:%M"):
+        try:
+            dt_naive = datetime.strptime(f"{date_str} {cleaned_time}", fmt)
+            return dt_naive.replace(tzinfo=tz_ff).astimezone(tz_paris)
+        except ValueError:
+            continue
+    return None
+
+
+req = Request(
+    XML_URL,
+    headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    },
+)
+with urlopen(req, timeout=20) as resp:
+    xml_data = resp.read()
+
 root = ET.fromstring(xml_data)
 
 lignes = [
@@ -36,28 +72,33 @@ for idx, ev in enumerate(root.findall("event"), start=1):
     forecast = (ev.findtext("forecast") or "").strip()
     previous = (ev.findtext("previous") or "").strip()
 
-    if not date_str or not time_str or "All Day" in time_str or "Tentative" in time_str:
+    dt_paris = parse_ff_datetime(date_str, time_str)
+    if dt_paris is None:
         continue
 
-    dt_naive = datetime.strptime(f"{date_str} {time_str}", "%m-%d-%Y %I:%M%p")
-    dt_paris = dt_naive.replace(tzinfo=tz_ff).astimezone(tz_paris)
+    dt_end_paris = dt_paris + timedelta(minutes=30)
 
     dt_stamp = datetime.now(ZoneInfo("UTC")).strftime("%Y%m%dT%H%M%SZ")
     dt_start = dt_paris.strftime("%Y%m%dT%H%M%S")
+    dt_end = dt_end_paris.strftime("%Y%m%dT%H%M%S")
 
-    summary = f"🔴 {country} - {title}".strip()
-    description = f"Impact: High\\nForecast: {forecast or '-'}\\nPrevious: {previous or '-'}"
+    summary_raw = f"🔴 {country} - {title}".strip()
+    description_raw = (
+        f"Impact: High\nForecast: {forecast or '-'}\nPrevious: {previous or '-'}"
+    )
 
-    lignes.extend([
-        "BEGIN:VEVENT",
-        f"UID:ff-high-{idx}-{dt_start}@ffauto",
-        f"DTSTAMP:{dt_stamp}",
-        f"SUMMARY:{summary}",
-        f"DESCRIPTION:{description}",
-        f"DTSTART;TZID=Europe/Paris:{dt_start}",
-        f"DTEND;TZID=Europe/Paris:{dt_start}",
-        "END:VEVENT",
-    ])
+    lignes.extend(
+        [
+            "BEGIN:VEVENT",
+            f"UID:ff-high-{idx}-{dt_start}@ffauto",
+            f"DTSTAMP:{dt_stamp}",
+            f"SUMMARY:{escape_ics_text(summary_raw)}",
+            f"DESCRIPTION:{escape_ics_text(description_raw)}",
+            f"DTSTART;TZID=Europe/Paris:{dt_start}",
+            f"DTEND;TZID=Europe/Paris:{dt_end}",
+            "END:VEVENT",
+        ]
+    )
 
 lignes.append("END:VCALENDAR")
 SORTIE.write_text("\r\n".join(lignes) + "\r\n", encoding="utf-8")
